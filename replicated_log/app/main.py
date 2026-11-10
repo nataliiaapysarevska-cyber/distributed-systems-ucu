@@ -23,6 +23,8 @@ transport = HttpTransport()
 master = MasterNode(
     transport=transport,
     secondaries=SECONDARIES,
+    base_delay=float(os.getenv("RETRY_BASE_DELAY", "0.5")),
+    max_delay=float(os.getenv("RETRY_MAX_DELAY", "16")),
 )
 
 

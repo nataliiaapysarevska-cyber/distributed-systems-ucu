@@ -1,5 +1,5 @@
 from fastapi import FastAPI
-from app.schema import ReplicatedMessage
+from app.schema import ReplicatedMessage, ReplicatedBatch
 from app.secondary_node import SecondaryNode
 from app.log_config import setup_logging
 import os
@@ -22,8 +22,14 @@ def replicate_message(data: ReplicatedMessage):
         logger.info("Replication delay: sleeping %s seconds for seq_N=%s", DELAY, data.sequence)
         time.sleep(DELAY)
 
-    secondary.append_message(data.message, data.sequence)
-    return {"status": "ok"}
+    last_sequence = secondary.append_message(data.message, data.sequence)
+    return {"status": "ok", "last_sequence": last_sequence}
+
+@app.post("/replicate_batch")
+def replicate_batch(data: ReplicatedBatch):
+    items = [(m.sequence, m.message) for m in data.messages]
+    last_sequence = secondary.append_batch(items)
+    return {"status": "ok", "last_sequence": last_sequence}
 
 
 @app.get("/messages")

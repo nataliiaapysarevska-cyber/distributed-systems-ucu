@@ -2,20 +2,24 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import as_completed
 from threading import Lock
 import logging
+import random
+import time
+import httpx
 
 logger = logging.getLogger(__name__)
 
 
 class MasterNode:
-    def __init__(self, transport, secondaries):
+    def __init__(self, transport, secondaries, base_delay=0.5, max_delay=16):
         self.transport = transport
         self.secondaries = secondaries
         self.messages = []
         self.sequence = 0
         self.lock = Lock()
-        self.executor = ThreadPoolExecutor(
-            max_workers=max(1, len(secondaries) * 5)
-        )
+        self.executors = {s: ThreadPoolExecutor(max_workers=max(1, len(secondaries) * 5)) for s in self.secondaries}
+        self.base_delay = base_delay
+        self.max_delay = max_delay
+        self.in_flight = {s: set() for s in self.secondaries}
 
     def append_message(self, message: str, w: int):
         if w <= 0 or w > len(self.secondaries) + 1:
@@ -31,9 +35,8 @@ class MasterNode:
 
         acks = 0
         for secondary_url in self.secondaries:
-            replicated_task = self.executor.submit(
-                self.transport.send,
-                self,
+            replicated_task = self.executors[secondary_url].submit(
+                self.send_with_retry,
                 secondary_url,
                 message,
                 sequence
@@ -41,7 +44,8 @@ class MasterNode:
             replicated_tasks.append(replicated_task)
 
         if required_secondary_acks == 0:
-            logger.info("Write concern satisfied for seq_N=%s: no Secondary ACK required, return response to Client", sequence)
+            logger.info("Write concern satisfied for seq_N=%s: no Secondary ACK required, return response to Client",
+                        sequence)
             return
 
         for replicated_task in as_completed(replicated_tasks):
@@ -62,6 +66,55 @@ class MasterNode:
             )
 
         logger.info("Write concern satisfied for seq_N=%s, message=%s", sequence, message)
+
+    def with_retry(self, description, func):
+        attempt = 0
+        while True:
+            try:
+                return func()
+            except Exception as e:
+                if not self.is_retryable(e):
+                    raise
+                delay = min(self.max_delay, self.base_delay * 2 ** min(attempt, 10)) + random.uniform(0, 1)
+                logger.warning("%s failed (%s), retry #%s in %.1fs", description, e, attempt + 1, delay)
+                time.sleep(delay)
+                attempt += 1
+
+
+    def send_with_retry(self, secondary, message, sequence):
+        with self.lock:
+            self.in_flight[secondary].add(sequence)
+        try:
+            last_sequence = self.with_retry(
+                f"seq_N={sequence} to {secondary}",
+                lambda: self.transport.send(self, secondary, message, sequence)
+            )
+        finally:
+            with self.lock:
+                self.in_flight[secondary].discard(sequence)
+        if last_sequence is not None and last_sequence < sequence:
+            self.catch_up(secondary, last_sequence, sequence)
+        return True
+
+    def catch_up(self, secondary, last_sequence, sequence):
+        with self.lock:
+            missing = [(item["sequence"], item["message"])
+                       for item in self.messages[last_sequence:sequence - 1]
+                       if item["sequence"] not in self.in_flight[secondary]]
+        if not missing:
+            return
+        logger.info("Catch-up %s: has up to seq_N=%s, sending batch %s..%s",
+                    secondary, last_sequence, missing[0][0], missing[-1][0])
+        self.with_retry(
+            f"catch-up batch {missing[0][0]}..{missing[-1][0]} to {secondary}",
+            lambda: self.transport.send_batch(self, secondary, missing),
+        )
+
+    @staticmethod
+    def is_retryable(e):
+        if isinstance(e, httpx.HTTPStatusError):
+            return e.response.status_code >= 500
+        return isinstance(e, (httpx.TransportError, ConnectionError, TimeoutError))
 
     def list_messages(self):
         with self.lock:

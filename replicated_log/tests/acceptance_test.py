@@ -1,4 +1,5 @@
 import os
+import subprocess
 import time
 
 import httpx
@@ -9,43 +10,68 @@ SECONDARY_URL_1 = os.getenv("SECONDARY_URL_1", "http://127.0.0.1:8001")
 SECONDARY_URL_2 = os.getenv("SECONDARY_URL_2", "http://127.0.0.1:8002")
 
 
-def post_message(message, w):
+def compose(*args, **env):
+    # Run "docker compose <args>" from Python; extra env vars (e.g. S2_DELAY="5") go to compose
+    subprocess.run(["docker", "compose", *args], check=True, env={**os.environ, **env})
+
+
+def post_message(message, w, timeout=15):
     return httpx.post(
         f"{MASTER_URL}/messages",
         json={"message": message, "write_concern": w},
-        timeout=15,
+        timeout=timeout,
     )
 
 
 def get_messages(node):
-    return httpx.get(f"{node}/messages").json()
+    try:
+        return httpx.get(f"{node}/messages", timeout=5).json()
+    except httpx.HTTPError:
+        return "down"
 
 
+def print_state():
+    print(f"Master messages: {get_messages(MASTER_URL)}")
+    print(f"Secondary1 messages: {get_messages(SECONDARY_URL_1)}")
+    print(f"Secondary2 messages: {get_messages(SECONDARY_URL_2)}")
+
+
+def wait_until(condition, timeout=30, interval=0.5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if condition():
+            return True
+        time.sleep(interval)
+    return False
+
+print("------Setup: M + S1 + S2 (S2 delay 5s)------")
+compose("down")
+compose("up", "-d", "--build", S2_DELAY="5")           # all three nodes, S2 is slow
+assert wait_until(lambda: all(get_messages(n) == [] for n in (MASTER_URL, SECONDARY_URL_1, SECONDARY_URL_2)))
+print_state()
+
+# ======================================================================
 print("--------Iteration 2 Semi-Synchronous replication: Acceptance tests started--------")
-print("------(Msg1, W=1)------")
+# ======================================================================
 
+print("------(Msg1, W=1)------")
 start = time.perf_counter()
 response1 = post_message("Msg1", 1)
 elapsed = time.perf_counter() - start
 
 print(f"Message 1 took {elapsed:.3f} seconds")
-print(f"Master messages: {get_messages(MASTER_URL)}")
-print(f"Secondary1 messages: {get_messages(SECONDARY_URL_1)}")
-print(f"Secondary2 messages: {get_messages(SECONDARY_URL_2)}")
+print_state()
 
 assert response1.status_code == 200
 assert get_messages(MASTER_URL) == ["Msg1"]
 
 print("------(Msg2, W=2)------")
 start = time.perf_counter()
-
 response2 = post_message("Msg2", 2)
 elapsed = time.perf_counter() - start
 
 print(f"Message 2 took {elapsed:.3f} seconds")
-print(f"Master messages: {get_messages(MASTER_URL)}")
-print(f"Secondary1 messages: {get_messages(SECONDARY_URL_1)}")
-print(f"Secondary2 messages: {get_messages(SECONDARY_URL_2)}")
+print_state()
 
 assert response2.status_code == 200
 assert get_messages(MASTER_URL) == ["Msg1", "Msg2"]
@@ -64,9 +90,7 @@ response4 = msg4_future.result()
 
 elapsed4 = time.perf_counter() - start4
 print(f"Message 4 took {elapsed4:.3f} seconds")
-print(f"Master messages: {get_messages(MASTER_URL)}")
-print(f"Secondary1 messages: {get_messages(SECONDARY_URL_1)}")
-print(f"Secondary2 messages: {get_messages(SECONDARY_URL_2)}")
+print_state()
 
 assert response4.status_code == 200
 assert elapsed4 < 1
@@ -76,9 +100,7 @@ assert get_messages(MASTER_URL) == ["Msg1", "Msg2", "Msg3", "Msg4"]
 response3 = msg3_future.result()
 elapsed3 = time.perf_counter() - start3
 print(f"Message 3 took {elapsed3:.3f} seconds")
-print(f"Master messages: {get_messages(MASTER_URL)}")
-print(f"Secondary1 messages: {get_messages(SECONDARY_URL_1)}")
-print(f"Secondary2 messages: {get_messages(SECONDARY_URL_2)}")
+print_state()
 
 assert response3.status_code == 200
 assert elapsed3 >= 5
@@ -90,12 +112,81 @@ assert get_messages(SECONDARY_URL_2)[:3] == ["Msg1", "Msg2", "Msg3"]
 
 print("------Eventual consistency (10s wait)------")
 time.sleep(10)
-print(f"Master messages: {get_messages(MASTER_URL)}")
-print(f"Secondary1 messages: {get_messages(SECONDARY_URL_1)}")
-print(f"Secondary2 messages: {get_messages(SECONDARY_URL_2)}")
+print_state()
 
 assert get_messages(MASTER_URL) == ["Msg1", "Msg2", "Msg3", "Msg4"]
 assert get_messages(SECONDARY_URL_1) == ["Msg1", "Msg2", "Msg3", "Msg4"]
 assert get_messages(SECONDARY_URL_2) == ["Msg1", "Msg2", "Msg3", "Msg4"]
 
 print("--------Iteration 2 Semi-Synchronous replication: All tests passed--------")
+
+
+# ======================================================================
+print("--------Iteration 3 Semi-Synchronous replication with Retry Mechanism: Acceptance tests started--------")
+# ======================================================================
+
+print("------1. Start M + S1 (S2 is down)------")
+compose("down")
+compose("up", "-d", "master", "secondary1")
+assert wait_until(lambda: get_messages(MASTER_URL) == [] and get_messages(SECONDARY_URL_1) == [])
+print_state()
+
+print("------2. (Msg1, W=1)------")
+start = time.perf_counter()
+response1 = post_message("Msg1", 1)
+elapsed = time.perf_counter() - start
+
+print(f"Message 1 took {elapsed:.3f} seconds")
+print_state()
+
+assert response1.status_code == 200
+assert get_messages(MASTER_URL) == ["Msg1"]
+
+print("------3. (Msg2, W=2)------")
+start = time.perf_counter()
+response2 = post_message("Msg2", 2)
+elapsed = time.perf_counter() - start
+
+print(f"Message 2 took {elapsed:.3f} seconds")
+print_state()
+
+assert response2.status_code == 200
+assert get_messages(MASTER_URL) == ["Msg1", "Msg2"]
+assert get_messages(SECONDARY_URL_1) == ["Msg1", "Msg2"]
+
+print("------4. (Msg3, W=3) - should wait------")
+executor = ThreadPoolExecutor(max_workers=2)
+start3 = time.perf_counter()
+msg3_future = executor.submit(post_message, "Msg3", 3, 120)   # long timeout: waits for S2
+time.sleep(1)
+assert not msg3_future.done(), "Msg3 W=3 must be blocked while S2 is down"
+print("Msg3 is blocked")
+
+print("------5. (Msg4, W=1) - should not be blocked by Msg3------")
+start4 = time.perf_counter()
+response4 = post_message("Msg4", 1)
+elapsed4 = time.perf_counter() - start4
+
+print(f"Message 4 took {elapsed4:.3f} seconds")
+print_state()
+
+assert response4.status_code == 200
+assert elapsed4 < 1
+assert get_messages(MASTER_URL) == ["Msg1", "Msg2", "Msg3", "Msg4"]
+
+print("------6. Start S2------")
+compose("up", "-d", "secondary2")
+response3 = msg3_future.result(timeout=120)
+elapsed3 = time.perf_counter() - start3
+
+print(f"Message 3 took {elapsed3:.3f} seconds")
+assert response3.status_code == 200
+
+print("------7. Check messages on S2------")
+assert wait_until(lambda: get_messages(SECONDARY_URL_2) == ["Msg1", "Msg2", "Msg3", "Msg4"]), f"S2 has {get_messages(SECONDARY_URL_2)}"
+print_state()
+
+assert get_messages(MASTER_URL) == ["Msg1", "Msg2", "Msg3", "Msg4"]
+assert get_messages(SECONDARY_URL_1) == ["Msg1", "Msg2", "Msg3", "Msg4"]
+
+print("--------Iteration 3 Semi-Synchronous replication with Retry Mechanism: All tests passed--------")

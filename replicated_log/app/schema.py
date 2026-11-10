@@ -7,3 +7,6 @@ class Message(BaseModel):
 class ReplicatedMessage(BaseModel):
     message: str
     sequence: int
+
+class ReplicatedBatch(BaseModel):
+    messages: list[ReplicatedMessage]

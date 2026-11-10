@@ -114,6 +114,75 @@ secondaryNode1.listMsgs() -> "m1", "m2"
 
 ---
 
+# Iteration 3.
+20 - 40 points
+![img_2.png](img_2.png)
+The current iteration should provide tunable semi-synchronicity for replication, with a retry mechanism that ensures all messages are delivered exactly once in total order.
+
+Main features (maximum 20 points):
+
+- If message delivery fails (due to connection, or internal server error, or the secondary being unavailable), the delivery attempts should be repeated - retry
+  - If one of the secondaries is down and w=3, the client should be blocked until the node becomes available. Clients running in parallel shouldn’t be blocked by the blocked one.
+  - If w > 1, the client should be blocked until the message is delivered to all secondaries required by the write concern level. Clients running in parallel shouldn’t be blocked by the blocked one.
+  - All messages that secondaries have missed due to unavailability should be replicated after (re)joining the master
+  - Retries can be implemented with an unlimited number of attempts but, possibly with some “smart” delay logic
+  - You can specify a timeout for the master in case if there is no response from the secondary
+- All messages should be present exactly once in the secondary log - deduplication
+- The order of messages should be the same in all nodes - total order
+  - If secondary has received messages [msg1, msg2, msg4], it shouldn’t display the message ‘msg4’ until the ‘msg3’ will be received
+
+**Testing**
+
+```text
+transport = MockedTransport()
+masterNode = MasterNode(transport)
+secondaryNode1 = SecondaryNode(transport)
+secondaryNode2 = SecondaryNode(transport)
+
+// testing retry
+transport.dropMessage(masterNode, secondaryNode1)
+masterNode.appendMsg("m1", w = 1) <- "m1" should be sent several times via retry logic
+sleep(10 sec)
+transport.removeDrop(masterNode, secondaryNode1)
+secondaryNode1.listMsgs() -> "m1"
+
+// testing retry and deduplication
+transport.setDelay(masterNode, secondaryNode2, 10 sec) // delay should be enough for several retries
+masterNode.appendMsg("m2", w = 1) <- "m2" should be sent several times via retry logic
+sleep(10 sec)
+transport.removeDelay(masterNode, secondaryNode2)
+secondaryNode2.listMsgs() -> "m1", "m2" // only-one "m2"
+
+// a new test run, starting from "m1" - testing total order
+// set the retry interval big enough to make several checks
+masterNode.appendMsg("m1", w = 1)
+masterNode.appendMsg("m2", w = 1)
+transport.dropMessage(masterNode, secondaryNode1)
+masterNode.appendMsg("m3", w = 1) <- "m3" should be re-sent via retry logic after the retry interval
+transport.removeDrop(masterNode, secondaryNode1)
+masterNode.appendMsg("m4", w = 1)
+secondaryNode1.listMsgs() -> "m1", "m2" // without "m3", "m4"
+// after retry interval (10 sec)
+secondaryNode1.listMsgs() -> "m1", "m2", "m3", "m4"
+```
+
+**Self-check acceptance test:**
+
+1. Start M + S1
+2. send (Msg1, W=1) - Ok
+3. send (Msg2, W=2) - Ok
+4. send (Msg3, W=3) - Wait
+5. send (Msg4, W=1) - Ok
+6. Start S2
+7. Check messages on S2 - [Msg1, Msg2, Msg3, Msg4]
+
+Additional features:
+
+- Heartbeats (+15 points): a heartbeat mechanism to check secondaries’ health (status): Healthy -> Suspected -> Unhealthy, with an API on the master: `GET /health`
+- Quorum append (+5 points): if there is no quorum, the master should be switched into read-only mode and shouldn’t accept messages append requests
+
+---
+
 # Implementation
 
 The implementation contains one Master and two Secondary nodes.
@@ -136,6 +205,46 @@ For the current configuration with two Secondaries:
 - `write_concern=3` - waits for both Secondary ACKs
 
 Replication is started for all Secondaries regardless of the selected write concern.
+
+### Retry (Iteration 3)
+
+Every delivery to a Secondary is wrapped in a retry loop (`with_retry`):
+
+- the number of attempts is unlimited - the loop exits only after an ACK
+- the pause between attempts grows exponentially (`base_delay * 2^attempt`) but is less than `max_delay`
+- a random jitter (0-1 s) is added to the pause, so that many pending messages do not retry at the same moment
+- only transient errors are retried: connection errors, timeouts and HTTP 5xx; HTTP 4xx and programming errors are raised immediately instead of being retried
+
+The sequence number is assigned once, when the message is received. Retries resend the same sequence number, so a Secondary can recognize duplicates.
+
+Retry parameters can be configured with environment variables:
+
+- `HTTP_TIMEOUT`: request timeout to a Secondary, s (default 15)
+- `RETRY_BASE_DELAY`: first pause between attempts, s (default 0.5)
+- `RETRY_MAX_DELAY`: maximum pause between attempts, s (default 16, in `docker-compose.yml` - 3)
+
+
+### Parallel clients are not blocked (Iteration 3)
+
+Each Secondary has its own thread pool. 
+In Iteration 2 there was one shared pool: endless retries to an unavailable Secondary could take all its threads and block clients that do not need that Secondary.
+
+- a client with `w=3` waits until the unavailable Secondary comes back
+- a client with `w=1` or `w=2` gets its response as soon as the required ACKs arrive
+
+### Catch-up after (re)joining (Iteration 3)
+
+Every Secondary response contains `last_sequence` - the last sequence number up to which the Secondary has all messages without gaps.
+
+After an ACK, the Master compares it with the sequence number of the delivered message.
+If `last_sequence` is lower, the Secondary has a gap, and the Master sends the missing messages in one batch via `POST /replicate_batch`.
+
+The Master also tracks the messages that are currently being delivered (`in_flight`) for every Secondary.
+Such messages are skipped during catch-up, because their own retry loop will deliver them.
+Only messages that were already acknowledged, but are missing on the Secondary, are sent in the batch.
+
+The ACK for a message is counted only after the catch-up is finished, so a client with `w=3` gets a response
+when the Secondary is able to show the message.
 
 ## Secondary
 
@@ -166,6 +275,20 @@ seq=3
 
 This preserves total message ordering even when replication messages arrive out of order.
 
+### Deduplication (Iteration 3)
+
+Messages are stored by their sequence number.
+If a message with an already known sequence number arrives, it is ignored and logged as a duplicate.
+The check and the write are done under one lock, so two copies arriving at the same time cannot both be stored.
+
+Every response (`/replicate` and `/replicate_batch`) returns the current `last_sequence`, including responses to duplicates.
+
+### API
+
+- `POST /replicate` - one message: `{"message": "m1", "sequence": 1}`
+- `POST /replicate_batch` - several messages: `{"messages": [{"message": "m1", "sequence": 1}, ...]}`
+- `GET /messages` - visible messages
+
 Master-to-Secondary communication is implemented over HTTP.
 
 ## Run with Docker
@@ -181,6 +304,8 @@ Services:
 - Master: http://127.0.0.1:8000
 - Secondary 1: http://127.0.0.1:8001
 - Secondary 2: http://127.0.0.1:8002
+
+The Master does not depend on the Secondaries at start-up: it can be started without them and keeps retrying until they become available.
 
 ### 2. Send messages
 
@@ -261,22 +386,128 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 
 `{"status":"ok","time to response (s)":5.014}`
 
+## Unavailable Secondary (manual check)
+
+Secondary 2 is not started
+
+```bash
+docker compose down
+docker compose up --build -d master secondary1      
+```
+
+Example with `write_concern=1`:
+
+```bash
+curl -X POST "http://127.0.0.1:8000/messages" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"i3-m1","write_concern":1}'
+```
+`{"status":"ok","time to response (s)":0.001}%`
+
+
+Example with `write_concern=2`:
+
+```bash
+curl -X POST "http://127.0.0.1:8000/messages" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"i3-m2","write_concern":2}'
+```
+
+`{"status":"ok","time to response (s)":0.015}% `
+
+Example with `write_concern=3`:
+
+```bash
+curl -X POST "http://127.0.0.1:8000/messages" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"i3-m3","write_concern":3}'
+```
+`.......wait..... `
+
+A message with `write_concern=3` now waits; messages with `write_concern=1|2` are answered immediately.
+After starting Secondary 2, the waiting request is completed and Secondary 2 receives all messages:
+
+In another terminal run 
+```bash
+docker compose up -d secondary2
+curl "http://127.0.0.1:8002/messages"
+```
+
+```
+[+] Running 1/1
+ ✔ Container replicated_log-secondary2-1  Started    
+```
+
+Result of i3-m3 message
+```
+curl -X POST "http://127.0.0.1:8000/messages" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"i3-m3","write_concern":3}'
+{"status":"ok","time to response (s)":38.181}%  
+```
+
+Read messages
+
+```
+curl "http://127.0.0.1:8000/messages"
+curl "http://127.0.0.1:8001/messages"
+curl "http://127.0.0.1:8002/messages"
+```
+Result 
+```
+["i3-m1","i3-m2","i3-m3"]["i3-m1","i3-m2","i3-m3"]["i3-m1","i3-m2","i3-m3"]
+```
+
+To check catch-up after a restart:
+
+```
+docker compose restart secondary2
+```
+
+```
+curl "http://127.0.0.1:8002/messages"
+[]
+```
+
+The next message sent to the Master triggers a catch-up batch, and Secondary 2 again returns the full log
+
+```
+curl -X POST "http://127.0.0.1:8000/messages" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"i3-restart","write_concern":2}'
+
+curl "http://127.0.0.1:8002/messages"
+["i3-m1","i3-m2","i3-m3","i3-restart"]
+```
+
+
+
 ## Testing
 
 ### Mocked Test Harness
 
+All harness tests (Iterations 1-3) are in `tests/mocked_test.py`.
+
 The mocked transport supports:
 
 - artificial replication delays
+- a response timeout: if the delay is longer than the timeout, the Master gets a `TimeoutError`,
+  but the message is still delivered to the Secondary later (as with a slow network) - this produces duplicates
 - reordered message delivery
+- dropped messages (`set_drop` / `remove_drop`) - the message does not reach the Secondary and the Master gets a `ConnectionError`
+- batch delivery used by catch-up
 
 Run the mocked test harness in Docker:
 
-`docker compose --profile test run --rm test`
+`docker compose --profile test run --rm --build test`
 
-Expected result: 
+or locally:
+
+`python -m tests.mocked_test`
+
+Expected result:
 ```text
-All tests passed
+==================== All tests passed ====================
 ```
 
 The mocked tests verify:
@@ -286,41 +517,42 @@ The mocked tests verify:
 - `w=1` returning without waiting for Secondaries
 - temporary inconsistency and eventual consistency
 - correct visible order when messages are physically delivered out of order
+- retry of a dropped message (Iteration 3)
+- retry with delayed delivery - several copies of a message arrive, only one is stored (Iteration 3)
+- total order: a message after a gap is hidden until the missing message is retried (Iteration 3)
+- catch-up of a restarted Secondary (additional test, not required by the task)
 
 ### Acceptance Test
 
-Start the system with Secondary 2 delayed by 5 seconds:
+The acceptance test starts and stops the containers itself (via `docker compose`), so it is run from the host:
 
 ```bash
-docker compose down
-S1_DELAY=0 S2_DELAY=5 docker compose up --build -d
+python -m tests.acceptance_test
 ```
 
-Run:
+Docker must be running. The test runs two scenarios one after another, each on a clean set of containers.
 
-```bash
-docker compose --profile acceptance run --rm acceptance
-```
-
-The acceptance test verifies the Iteration 2 scenario:
+**Iteration 2** - all nodes are running, Secondary 2 is delayed by 5 seconds:
 
 ```text
 Msg1, W=1 -> OK
-
 Msg2, W=2 -> OK
-
 Msg3, W=3 -> waits for delayed Secondary 2
-
-Msg4, W=1 -> OK
-             does not wait for Msg3
+Msg4, W=1 -> OK, does not wait for Msg3
 ```
 
-During the test, Secondary 2 can temporarily contain fewer visible messages than the Master and Secondary 1.
+After replication completes, all nodes eventually contain `[Msg1, Msg2, Msg3, Msg4]`.
 
-After replication completes, all nodes eventually contain:
+**Iteration 3** - Secondary 2 is not started at the beginning:
 
 ```text
-[Msg1, Msg2, Msg3, Msg4]
+1. Start M + S1
+2. Msg1, W=1 -> OK
+3. Msg2, W=2 -> OK
+4. Msg3, W=3 -> waits (Secondary 2 is down)
+5. Msg4, W=1 -> OK, not blocked by Msg3
+6. Start S2  -> Msg3 is completed
+7. S2 -> [Msg1, Msg2, Msg3, Msg4]
 ```
 
 ## Logging
@@ -344,6 +576,9 @@ The logs include information about:
 - artificial replication delays
 - messages waiting because of sequence gaps
 - reordered delivery in the mocked transport
+- failed delivery attempts and the pause before the next retry
+- ignored duplicates
+- catch-up batches sent to a Secondary
 
 ## Stop the System
 

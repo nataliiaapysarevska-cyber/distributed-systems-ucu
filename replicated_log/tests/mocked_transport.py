@@ -1,6 +1,5 @@
 import time
-from threading import Event
-from threading import Lock
+from threading import Event, Lock, Timer
 import logging
 
 logger = logging.getLogger(__name__)
@@ -8,12 +7,14 @@ logger = logging.getLogger(__name__)
 
 class MockedTransport:
 
-    def __init__(self):
+    def __init__(self, timeout=None):
         self.delays = {}
         self.reorder_messages = {}
         self.buffer = {}
         self.reorder_events = {}
         self.lock = Lock()
+        self.timeout = timeout
+        self.drop_messages = {}
 
     def set_delay(self, master, secondary, delay_seconds):
         self.delays[(master, secondary)] = delay_seconds
@@ -28,11 +29,24 @@ class MockedTransport:
     def remove_reorder(self, master, secondary):
         self.reorder_messages.pop((master, secondary), None)
 
+    def set_drop(self, master, secondary):
+        self.drop_messages[(master, secondary)] = True
+
+    def remove_drop(self, master, secondary):
+        self.drop_messages.pop((master, secondary), None)
+
     def send(self, master, secondary, message, sequence):
         key = (master, secondary)
 
+        if key in self.drop_messages:
+            raise ConnectionError("Message dropped")
+
         delay = self.delays.get(key, 0)
 
+        if self.timeout is not None and delay > self.timeout:
+            Timer(delay, secondary.append_message, args=(message, sequence)).start()
+            time.sleep(self.timeout)
+            raise TimeoutError(f"no response from secondary within {self.timeout}s")
         if delay > 0:
             time.sleep(delay)
 
@@ -57,8 +71,7 @@ class MockedTransport:
                     self.remove_reorder(master, secondary)
 
         if not has_reorder:
-            secondary.append_message(message, sequence)
-            return True
+            return secondary.append_message(message, sequence)
 
         event = self.reorder_events[key]
 
@@ -79,4 +92,10 @@ class MockedTransport:
                     f"Reorder buffer was not filled for seq={sequence}"
                 )
 
-        return True
+        return secondary.last_sequence
+
+    def send_batch(self, master, secondary, messages):
+        key = (master, secondary)
+        if key in self.drop_messages:
+            raise ConnectionError("Batch dropped")
+        return secondary.append_batch(messages)
