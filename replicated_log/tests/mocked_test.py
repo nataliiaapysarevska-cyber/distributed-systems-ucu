@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from app.master_node import MasterNode
 from app.secondary_node import SecondaryNode
 from tests.mocked_transport import MockedTransport
-
+from app.phi_failure_detector import HEALTHY, UNHEALTHY
 
 def wait_until(condition, timeout=5, interval=0.1):
     deadline = time.time() + timeout
@@ -222,5 +222,56 @@ print("After m4 (catch-up):")
 print_state(master, secondary1, secondary2)
 print("Catch-up after restart test passed")
 
+# ======================================================================
+print("\n==================== Iteration 3: Heartbeats ====================")
+# ======================================================================
+
+print("\n-------- Heartbeats: health statuses --------")
+transport = MockedTransport()
+secondary1 = SecondaryNode(transport)
+secondary2 = SecondaryNode(transport)
+master = MasterNode(transport=transport,
+                    secondaries=[secondary1, secondary2],
+                    heartbeat_interval=0.2)
+
+s1, s2 = str(secondary1), str(secondary2)
+assert wait_until(lambda: master.health() == {s1: HEALTHY, s2: HEALTHY})
+print("Both Healthy:", list(master.health().values()))
+
+transport.set_drop(master, secondary2)
+start = time.perf_counter()
+assert wait_until(lambda: master.health()[s2] == UNHEALTHY)
+print(f"S2 Unhealthy after {time.perf_counter() - start:.1f}s:", list(master.health().values()))
+assert master.health()[s1] == HEALTHY
+
+transport.remove_drop(master, secondary2)
+assert wait_until(lambda: master.health()[s2] == HEALTHY)
+print("S2 Healthy again:", list(master.health().values()))
+print("Health statuses test passed")
+
+
+print("\n-------- Heartbeats: retry wakes up on recovery --------")
+transport = MockedTransport()
+secondary1 = SecondaryNode(transport)
+secondary2 = SecondaryNode(transport)
+master = MasterNode(transport=transport,
+                    secondaries=[secondary1, secondary2],
+                    base_delay=16,
+                    max_delay=16, heartbeat_interval=0.2)
+s2 = str(secondary2)
+assert wait_until(lambda: master.health()[s2] == HEALTHY)
+
+transport.set_drop(master, secondary2)
+msg_future = ThreadPoolExecutor(max_workers=1).submit(master.append_message, "m1", 3)
+assert wait_until(lambda: master.health()[s2] == UNHEALTHY)
+
+transport.remove_drop(master, secondary2)
+start = time.perf_counter()
+msg_future.result(timeout=30)
+elapsed = time.perf_counter() - start
+print(f"  m1 W=3 completed {elapsed:.1f}s after S2 came back (retry pause is 16s)")
+assert elapsed < 3, f"retry was not woken up: {elapsed:.1f}s"
+assert secondary2.list_messages() == ["m1"]
+print("Retry wake-up test passed")
 
 print("\n==================== All tests passed ====================")

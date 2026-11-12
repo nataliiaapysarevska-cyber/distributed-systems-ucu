@@ -222,6 +222,9 @@ Retry parameters can be configured with environment variables:
 - `HTTP_TIMEOUT`: request timeout to a Secondary, s (default 15)
 - `RETRY_BASE_DELAY`: first pause between attempts, s (default 0.5)
 - `RETRY_MAX_DELAY`: maximum pause between attempts, s (default 16, in `docker-compose.yml` - 3)
+- `HEARTBEAT_INTERVAL`: pause between heartbeats, s (default 1)
+
+When a Secondary becomes Healthy again, all retries to it are woken up immediately instead of waiting for the end of the backoff pause.
 
 
 ### Parallel clients are not blocked (Iteration 3)
@@ -245,6 +248,53 @@ Only messages that were already acknowledged, but are missing on the Secondary, 
 
 The ACK for a message is counted only after the catch-up is finished, so a client with `w=3` gets a response
 when the Secondary is able to show the message.
+
+### Heartbeats (additional feature)
+
+The Master pings every Secondary (`GET /health`) once per `HEARTBEAT_INTERVAL` in a separate background thread per Secondary and stores the arrival times of the last 100 answers.
+
+The status is calculated with a **phi accrual failure detector**:
+
+![img_3.png](img_3.png)
+
+1. intervals between consecutive heartbeats → mean `μ` and standard deviation `σ` (`σ` is at least 0.5 s)
+2. `t` - time since the last heartbeat
+3. `P_later(t) = 1 - F(t)` - probability that a normal interval is even longer than `t` (`F` - CDF of the normal distribution)
+4. `φ = -log10(P_later(t))`
+
+φ Status: 
+-  φ < 1 - Healthy
+- 1 ≤ φ < 8 - Suspected 
+- φ ≥ 8 (or no heartbeats at all) - Unhealthy
+
+8 is the default conviction threshold in Cassandra and Akka. With a 1s interval a Secondary becomes Suspected after 2s of silence and Unhealthy after 4s.
+
+Heartbeats are also used to:
+
+- wake up retries when a Secondary becomes Healthy again
+- catch up a Secondary without new messages: the `/health` answer contains `last_sequence`;
+  if it is lower than the Master's last sequence number, missing messages are sent in a batch
+  (in the Secondary's thread pool, so the heartbeat thread is not blocked; one catch-up at a time)
+
+`GET /health` on the Master returns the status of every Secondary:
+
+```json
+{"http://secondary1:8000": "Healthy", "http://secondary2:8000": "Unhealthy"}
+```
+
+Status changes are logged: `Secondary http://secondary2:8000: Healthy -> Suspected`.
+
+### Quorum append (additional feature)
+
+Before a new message gets a sequence number, the Master checks the quorum: the majority of all nodes (Master included) must be alive.
+Healthy and Suspected Secondaries count as alive.
+
+With 2 Secondaries: 
+- one Secondary down - writes are accepted (2 of 3)
+- both down - read-only mode (1 of 3).
+
+In read-only mode `POST /messages` returns `503` with `No quorum: master is in read-only mode`; `GET /messages` still works.
+The status is updated once per heartbeat, so read-only mode starts with a delay of up to one heartbeat interval.
 
 ## Secondary
 
@@ -288,6 +338,7 @@ Every response (`/replicate` and `/replicate_batch`) returns the current `last_s
 - `POST /replicate` - one message: `{"message": "m1", "sequence": 1}`
 - `POST /replicate_batch` - several messages: `{"messages": [{"message": "m1", "sequence": 1}, ...]}`
 - `GET /messages` - visible messages
+- `GET /health` - `{"status": "ok", "last_sequence": N}`, used by heartbeats
 
 Master-to-Secondary communication is implemented over HTTP.
 
@@ -295,7 +346,7 @@ Master-to-Secondary communication is implemented over HTTP.
 
 ### 1. Start the system
 
-```bash
+```
 docker compose up --build
 ```
 
@@ -311,7 +362,7 @@ The Master does not depend on the Secondaries at start-up: it can be started wit
 
 Example with `write_concern=1`:
 
-```bash
+```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"m1","write_concern":1}'
@@ -319,7 +370,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 
 Example with `write_concern=2`:
 
-```bash
+```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"m2","write_concern":2}'
@@ -327,7 +378,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 
 Example with `write_concern=3`:
 
-```bash
+```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"m3","write_concern":3}'
@@ -335,7 +386,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 
 ### 3. Read messages
 
-```bash
+```
 curl "http://127.0.0.1:8000/messages"
 curl "http://127.0.0.1:8001/messages"
 curl "http://127.0.0.1:8002/messages"
@@ -347,7 +398,7 @@ Secondary delays can be configured using environment variables.
 
 For example:
 
-```bash
+```
 docker compose down
 S1_DELAY=0 S2_DELAY=5 docker compose up --build -d
 ```
@@ -358,7 +409,7 @@ This can be used to observe temporary inconsistency between the Master and Secon
 
 Example with `write_concern=1`:
 
-```bash
+```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"m1","write_concern":1}'
@@ -368,7 +419,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 
 Example with `write_concern=2`:
 
-```bash
+```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"m2","write_concern":2}'
@@ -378,7 +429,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 
 Example with `write_concern=3`:
 
-```bash
+```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"m3","write_concern":3}'
@@ -390,14 +441,14 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 
 Secondary 2 is not started
 
-```bash
+```
 docker compose down
 docker compose up --build -d master secondary1      
 ```
 
 Example with `write_concern=1`:
 
-```bash
+```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"i3-m1","write_concern":1}'
@@ -407,7 +458,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 
 Example with `write_concern=2`:
 
-```bash
+```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"i3-m2","write_concern":2}'
@@ -417,7 +468,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 
 Example with `write_concern=3`:
 
-```bash
+```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"i3-m3","write_concern":3}'
@@ -428,7 +479,7 @@ A message with `write_concern=3` now waits; messages with `write_concern=1|2` ar
 After starting Secondary 2, the waiting request is completed and Secondary 2 receives all messages:
 
 In another terminal run 
-```bash
+```
 docker compose up -d secondary2
 curl "http://127.0.0.1:8002/messages"
 ```
@@ -482,6 +533,49 @@ curl "http://127.0.0.1:8002/messages"
 
 
 
+## Heartbeats and quorum (manual check)
+
+```
+docker compose up --build -d
+docker compose stop secondary2
+docker compose logs -f master        
+curl "http://127.0.0.1:8000/health"
+```
+
+Result 
+```
+master-1  | 2026-11-12 18:57:33,595 master INFO app.master_node: Secondary http://secondary2:8000: None -> Healthy
+master-1  | 2026-11-12 18:57:33,595 master INFO app.master_node: Secondary http://secondary1:8000: None -> Healthy
+master-1  | 2026-11-12 18:57:36,628 master INFO app.master_node: Secondary http://secondary2:8000: Healthy -> Suspected
+master-1  | 2026-11-12 18:57:38,659 master INFO app.master_node: Secondary http://secondary2:8000: Suspected -> Unhealthy
+
+{"http://secondary1:8000":"Healthy","http://secondary2:8000":"Suspected"}
+{"http://secondary1:8000":"Healthy","http://secondary2:8000":"Unhealthy"}
+```
+
+Stop both Secondaries - the Master switches to read-only mode:
+
+```
+docker compose stop secondary1
+curl -X POST "http://127.0.0.1:8000/messages" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"m1","write_concern":1}'
+```
+
+Result
+`{"detail":"No quorum: master is in read-only mode, system cannot guarantee replication"}`
+
+After `docker compose start secondary1 secondary2` writes are accepted again, and the restarted Secondaries catch up via heartbeats.
+```
+curl -X POST "http://127.0.0.1:8000/messages" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"m2","write_concern":1}'
+```
+Result
+```
+{"status":"ok","time to response (s)":0.001}% 
+```
+
 ## Testing
 
 ### Mocked Test Harness
@@ -521,12 +615,14 @@ The mocked tests verify:
 - retry with delayed delivery - several copies of a message arrive, only one is stored (Iteration 3)
 - total order: a message after a gap is hidden until the missing message is retried (Iteration 3)
 - catch-up of a restarted Secondary (additional test, not required by the task)
+- heartbeat statuses: Healthy -> Unhealthy -> Healthy (additional)
+- a retry with a 16 s pause is woken up when the Secondary becomes Healthy (additional)
 
 ### Acceptance Test
 
 The acceptance test starts and stops the containers itself (via `docker compose`), so it is run from the host:
 
-```bash
+```
 python -m tests.acceptance_test
 ```
 
@@ -559,7 +655,7 @@ After replication completes, all nodes eventually contain `[Msg1, Msg2, Msg3, Ms
 
 View Docker logs:
 
-```bash
+```
 docker compose logs master
 docker compose logs secondary1
 docker compose logs secondary2
@@ -579,9 +675,10 @@ The logs include information about:
 - failed delivery attempts and the pause before the next retry
 - ignored duplicates
 - catch-up batches sent to a Secondary
+- Secondary status changes (Healthy / Suspected / Unhealthy)
 
 ## Stop the System
 
-```bash
+```
 docker compose down
 ```

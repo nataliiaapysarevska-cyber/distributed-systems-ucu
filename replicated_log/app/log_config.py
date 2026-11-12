@@ -14,3 +14,4 @@ def setup_logging():
         ],
         force=True,
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)

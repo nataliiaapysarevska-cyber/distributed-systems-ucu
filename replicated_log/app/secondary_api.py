@@ -35,3 +35,7 @@ def replicate_batch(data: ReplicatedBatch):
 @app.get("/messages")
 def get_messages():
     return secondary.list_messages()
+
+@app.get("/health")
+def get_health_status():
+    return {"status": "ok", "last_sequence": secondary.get_last_sequence()}

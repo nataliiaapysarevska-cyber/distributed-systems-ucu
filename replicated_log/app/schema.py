@@ -10,3 +10,6 @@ class ReplicatedMessage(BaseModel):
 
 class ReplicatedBatch(BaseModel):
     messages: list[ReplicatedMessage]
+
+class NoQuorumError(Exception):
+    pass

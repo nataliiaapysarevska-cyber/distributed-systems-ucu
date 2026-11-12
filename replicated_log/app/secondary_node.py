@@ -36,3 +36,7 @@ class SecondaryNode:
     def list_messages(self):
         with self.lock:
             return list(self.messages.values()[:self.last_sequence])
+
+    def get_last_sequence(self):
+        with self.lock:
+            return self.last_sequence

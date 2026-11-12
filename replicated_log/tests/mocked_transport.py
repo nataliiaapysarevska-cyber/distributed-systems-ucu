@@ -99,3 +99,9 @@ class MockedTransport:
         if key in self.drop_messages:
             raise ConnectionError("Batch dropped")
         return secondary.append_batch(messages)
+
+    def ping(self, master, secondary):
+        key = (master, secondary)
+        if key in self.drop_messages:
+            raise ConnectionError("Ping dropped")
+        return secondary.get_last_sequence()

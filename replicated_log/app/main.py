@@ -3,7 +3,7 @@ import time
 
 from app.master_node import MasterNode
 from app.transport import HttpTransport
-from app.schema import Message
+from app.schema import Message, NoQuorumError
 from app.log_config import setup_logging
 import os
 from fastapi import HTTPException
@@ -25,6 +25,7 @@ master = MasterNode(
     secondaries=SECONDARIES,
     base_delay=float(os.getenv("RETRY_BASE_DELAY", "0.5")),
     max_delay=float(os.getenv("RETRY_MAX_DELAY", "16")),
+    heartbeat_interval=float(os.getenv("HEARTBEAT_INTERVAL", "1")),
 )
 
 
@@ -38,6 +39,11 @@ def add_message(data: Message):
             status_code=400,
             detail=str(e)
         )
+    except NoQuorumError as e:
+        raise HTTPException(
+            status_code=503,
+            detail=str(e)
+        )
     t_end = time.perf_counter()
     return {"status": "ok", "time to response (s)": round(t_end - t_start, 3)}
 
@@ -45,3 +51,7 @@ def add_message(data: Message):
 @app.get("/messages")
 def get_messages():
     return master.list_messages()
+
+@app.get("/health")
+def get_health():
+    return master.health()
