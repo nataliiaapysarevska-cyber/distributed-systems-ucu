@@ -96,24 +96,21 @@ print("\n-------- Iteration 2: Reordering --------")
 transport = MockedTransport()
 secondary1 = SecondaryNode(transport)
 secondary2 = SecondaryNode(transport)
-master = MasterNode(transport=transport, secondaries=[secondary1, secondary2])
+master = MasterNode(transport=transport, secondaries=[secondary1, secondary2], max_delay=1)
 
-# Secondary1 waits for 2 messages and receives them in reverse order
+# set drop to Secondary1 so that m1 and m2 are sent to it in one batch
+transport.set_drop(master, secondary1)
+master.append_message("m1", 1)
+master.append_message("m2", 1)
+
+
 transport.set_reorder(master, secondary1, 2)
+transport.remove_drop(master, secondary1)
 start = time.perf_counter()
-
-with ThreadPoolExecutor(max_workers=4) as executor:
-    m1_future = executor.submit(master.append_message, "m1", 3)
-    m2_future = executor.submit(master.append_message, "m2", 3)
-    m1_future.result()
-    m2_future.result()
-
+assert wait_until(lambda: secondary1.list_messages() == ["m1", "m2"])
 elapsed = time.perf_counter() - start
-
-assert master.list_messages() == ["m1", "m2"]
-assert secondary1.list_messages() == ["m1", "m2"]
 assert secondary2.list_messages() == ["m1", "m2"]
-print(f"  Replicated in {elapsed:.2f}s")
+print(f"  Replicated in {elapsed:.2f}s after Secondary1 became available")
 print_state(master, secondary1, secondary2)
 print("Reordering test passed")
 

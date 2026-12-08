@@ -1,16 +1,15 @@
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import as_completed
+
 from threading import Lock, Event
 from collections import deque
 from app.schema import NoQuorumError
 import logging
 import random
 import time
-import httpx
 import threading
 from app.phi_failure_detector import PhiAccrualDetector, HEALTHY, UNHEALTHY
 
 logger = logging.getLogger(__name__)
+BATCH_SIZE = 100
 
 
 class MasterNode:
@@ -20,19 +19,21 @@ class MasterNode:
         self.messages = []
         self.sequence = 0
         self.lock = Lock()
-        self.executors = {s: ThreadPoolExecutor(max_workers=max(1, len(secondaries) * 5)) for s in self.secondaries}
         self.base_delay = base_delay
         self.max_delay = max_delay
-        self.in_flight = {s: set() for s in self.secondaries}
-        self.catching_up = {s: False for s in self.secondaries}
         self.detector = PhiAccrualDetector(expected_interval=heartbeat_interval or 1.0)
         self.heartbeat_interval = heartbeat_interval
         self.heartbeats = {s: deque(maxlen=100) for s in secondaries}
         self.secondary_statuses = {s: None for s in secondaries}
         self.recovered_nodes = {s: Event() for s in secondaries}
+
+        self.secondary_last_sequence = {s: 0 for s in secondaries}
+        self.replication_progress = threading.Condition(self.lock)
         if heartbeat_interval is not None:
             for s in secondaries:
                 threading.Thread(target=self.heartbeat_loop, args=(s,), daemon=True).start()
+        for s in secondaries:
+            threading.Thread(target=self.replication_worker, args=(s,), daemon=True).start()
 
     def append_message(self, message: str, w: int):
         if not self.quorum():
@@ -40,93 +41,54 @@ class MasterNode:
 
         if w <= 0 or w > len(self.secondaries) + 1:
             raise ValueError(f"Write concern must be between 1 and {len(self.secondaries) + 1}")
-        with self.lock:
-            self.sequence += 1
-            sequence = self.sequence
-            logger.info("Received message: %s, seq_N=%s, write_concern=%s", message, sequence, w)
-            self.messages.append({"sequence": sequence, "message": message})
-
-        replicated_tasks = []
         required_secondary_acks = w - 1
 
-        acks = 0
-        for secondary_url in self.secondaries:
-            replicated_task = self.executors[secondary_url].submit(
-                self.send_with_retry,
-                secondary_url,
-                message,
-                sequence
-            )
-            replicated_tasks.append(replicated_task)
+        with self.replication_progress:
+            self.sequence += 1
+            sequence = self.sequence
+            self.messages.append({"sequence": sequence, "message": message})
+            logger.info("Received message: %s, seq_N=%s, write_concern=%s", message, sequence, w)
 
-        if required_secondary_acks == 0:
-            logger.info("Write concern satisfied for seq_N=%s: no Secondary ACK required, return response to Client",
-                        sequence)
-            return
+            # new message: wake up the couriers
+            self.replication_progress.notify_all()
 
-        for replicated_task in as_completed(replicated_tasks):
-            try:
-                replicated_task.result()
-                acks += 1
+            if required_secondary_acks == 0:
                 logger.info(
-                    "ACK received for seq_N=%s: %s/%s required Secondary ACKs", sequence, acks, required_secondary_acks)
-            except Exception as e:
-                logger.error("Failed to ack message: %s", e)
+                    "Write concern satisfied for seq_N=%s: no Secondary ACK required, return response to Client",
+                    sequence)
+                return
 
-            if acks == required_secondary_acks:
-                break
-        if acks < required_secondary_acks:
-            raise RuntimeError(
-                f"Write concern not satisfied: "
-                f"required {required_secondary_acks} secondary ACKs, got {acks}"
-            )
+            self.replication_progress.wait_for(
+                lambda: sum(1 for s in self.secondaries
+                            if self.secondary_last_sequence[s] >= sequence) >= required_secondary_acks)
 
         logger.info("Write concern satisfied for seq_N=%s, message=%s", sequence, message)
 
-    def with_retry(self, description, func, secondary):
+
+    def replication_worker(self, secondary):
         attempt = 0
         while True:
+            with self.replication_progress:
+                self.replication_progress.wait_for(
+                    lambda: self.sequence > self.secondary_last_sequence[secondary])
+                start = self.secondary_last_sequence[secondary]
+                batch = [(item["sequence"], item["message"])
+                         for item in self.messages[start:start + BATCH_SIZE]]
+
             try:
-                return func()
+                last_sequence = self.transport.send_batch(self, secondary, batch)
             except Exception as e:
-                if not self.is_retryable(e):
-                    raise
                 delay = min(self.max_delay, self.base_delay * 2 ** min(attempt, 10)) + random.uniform(0, 1)
-                logger.warning("%s failed (%s), retry #%s in %.1fs", description, e, attempt + 1, delay)
+                logger.warning("Batch %s..%s to %s failed (%s), retry #%s in %.1fs",
+                               batch[0][0], batch[-1][0], secondary, e, attempt + 1, delay)
                 self.recovered_nodes[secondary].wait(timeout=delay)
                 attempt += 1
+                continue
 
-
-    def send_with_retry(self, secondary, message, sequence):
-        with self.lock:
-            self.in_flight[secondary].add(sequence)
-        try:
-            last_sequence = self.with_retry(
-                f"seq_N={sequence} to {secondary}",
-                lambda: self.transport.send(self, secondary, message, sequence),
-                secondary
-            )
-        finally:
-            with self.lock:
-                self.in_flight[secondary].discard(sequence)
-        if last_sequence is not None and last_sequence < sequence:
-            self.catch_up(secondary, last_sequence, sequence)
-        return True
-
-    def catch_up(self, secondary, last_sequence, sequence):
-        with self.lock:
-            missing = [(item["sequence"], item["message"])
-                       for item in self.messages[last_sequence:sequence - 1]
-                       if item["sequence"] not in self.in_flight[secondary]]
-        if not missing:
-            return
-        logger.info("Catch-up %s: has up to seq_N=%s, sending batch %s..%s",
-                    secondary, last_sequence, missing[0][0], missing[-1][0])
-        self.with_retry(
-            f"catch-up batch {missing[0][0]}..{missing[-1][0]} to {secondary}",
-            lambda: self.transport.send_batch(self, secondary, missing),
-            secondary
-        )
+            attempt = 0
+            with self.replication_progress:
+                self.secondary_last_sequence[secondary] = last_sequence
+                self.replication_progress.notify_all()
 
     def heartbeat_loop(self, secondary):
         while True:
@@ -134,24 +96,15 @@ class MasterNode:
                 last_sequence = self.transport.ping(self, secondary)
                 with self.lock:
                     self.heartbeats[secondary].append(time.time())
-                    current = self.sequence
-                    flag_need_catch_up = last_sequence is not None and last_sequence < current and not self.catching_up[secondary]
-                    if flag_need_catch_up:
-                        self.catching_up[secondary] = True
-                if flag_need_catch_up:
-                    logger.info("Heartbeat: %s has up to seq_N=%s, master has %s", secondary, last_sequence, current)
-                    self.executors[secondary].submit(self.heartbeat_catch_up, secondary, last_sequence, current)
+                    if last_sequence is not None and last_sequence < self.secondary_last_sequence[secondary]:
+                        logger.info("Heartbeat: %s has up to seq_N=%s, master expected %s, resetting cursor",
+                                    secondary, last_sequence, self.secondary_last_sequence[secondary])
+                        self.secondary_last_sequence[secondary] = last_sequence
+                        self.replication_progress.notify_all()
             except Exception as e:
                 logger.debug("Heartbeat to %s failed: %s", secondary, e)
             self.update_status(secondary)
             time.sleep(self.heartbeat_interval)
-
-    def heartbeat_catch_up(self, secondary, last_sequence, current):
-        try:
-            self.catch_up(secondary, last_sequence, current + 1)
-        finally:
-            with self.lock:
-                self.catching_up[secondary] = False
 
     def health(self):
         with self.lock:
@@ -181,12 +134,6 @@ class MasterNode:
         alive = 1 + sum(1 for st in statuses if st != UNHEALTHY)
         majority = (len(self.secondaries) + 1) // 2 + 1
         return alive >= majority
-
-    @staticmethod
-    def is_retryable(e):
-        if isinstance(e, httpx.HTTPStatusError):
-            return e.response.status_code >= 500
-        return isinstance(e, (httpx.TransportError, ConnectionError, TimeoutError))
 
     def list_messages(self):
         with self.lock:

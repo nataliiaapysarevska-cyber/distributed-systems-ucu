@@ -194,7 +194,7 @@ The Master:
 - accepts new messages via `POST /messages`
 - stores messages in memory
 - assigns a monotonically increasing sequence number to every message
-- replicates every message to all Secondary nodes in parallel
+- replicates messages to all Secondary nodes in parallel (one replication worker per Secondary)
 - uses `write_concern` to determine how many Secondary ACKs must be received before responding to the client
 - allows multiple client requests to be processed concurrently
 
@@ -206,48 +206,53 @@ For the current configuration with two Secondaries:
 
 Replication is started for all Secondaries regardless of the selected write concern.
 
-### Retry (Iteration 3)
+### Replication worker (Iteration 3, reworked after the review)
 
-Every delivery to a Secondary is wrapped in a retry loop (`with_retry`):
+The first version started a separate task with its own retry loop for every message and every Secondary.
+An unavailable Secondary could take all threads of the pool, and the same messages could be sent by several paths at once
+(retry, catch-up after ACK, catch-up from heartbeat).
 
-- the number of attempts is unlimited - the loop exits only after an ACK
-- the pause between attempts grows exponentially (`base_delay * 2^attempt`) but is less than `max_delay`
-- a random jitter (0-1 s) is added to the pause, so that many pending messages do not retry at the same moment
-- only transient errors are retried: connection errors, timeouts and HTTP 5xx; HTTP 4xx and programming errors are raised immediately instead of being retried
+Now there is **one replication worker per Secondary** and one replication path.
 
-The sequence number is assigned once, when the message is received. Retries resend the same sequence number, so a Secondary can recognize duplicates.
+The Master keeps a cursor for every Secondary - `secondary_last_sequence`: the Secondary has all messages up to this number.
 
-Retry parameters can be configured with environment variables:
+The worker loop:
+
+1. sleeps until the Master has messages that the Secondary does not have yet
+2. sends them in one batch (up to 100 messages) via `POST /replicate_batch`
+3. success - the cursor becomes `last_sequence` from the answer, waiting clients are notified
+4. failure - waits and tries again
+
+A client waits (on a `threading.Condition`) until `w - 1` Secondaries have a cursor >= its sequence number.
+
+Result:
+
+- one thread per Secondary, regardless of how many messages are pending
+- a client with `w=3` waits until the unavailable Secondary comes back; clients with `w=1` / `w=2` are not blocked
+- when the Secondary is healthy, a batch usually contains one message; after downtime it contains everything that was missed
+
+### Retry
+
+- the number of attempts is unlimited - the worker never stops
+- the pause between attempts grows exponentially (`base_delay * 2^attempt`), but is never longer than `max_delay` (plus jitter)
+- a random jitter (0-1 s) is added to the pause
+- when a Secondary becomes Healthy again (heartbeats), the worker is woken up immediately instead of waiting for the end of the pause
+
+The sequence number is assigned once, when the message is received, so a Secondary can recognize duplicates.
+
+Parameters (environment variables):
 
 - `HTTP_TIMEOUT`: request timeout to a Secondary, s (default 15)
 - `RETRY_BASE_DELAY`: first pause between attempts, s (default 0.5)
 - `RETRY_MAX_DELAY`: maximum pause between attempts, s (default 16, in `docker-compose.yml` - 3)
 - `HEARTBEAT_INTERVAL`: pause between heartbeats, s (default 1)
 
-When a Secondary becomes Healthy again, all retries to it are woken up immediately instead of waiting for the end of the backoff pause.
+### Catch-up after (re)joining
 
+There is no separate catch-up mechanism - the same worker does it.
 
-### Parallel clients are not blocked (Iteration 3)
-
-Each Secondary has its own thread pool. 
-In Iteration 2 there was one shared pool: endless retries to an unavailable Secondary could take all its threads and block clients that do not need that Secondary.
-
-- a client with `w=3` waits until the unavailable Secondary comes back
-- a client with `w=1` or `w=2` gets its response as soon as the required ACKs arrive
-
-### Catch-up after (re)joining (Iteration 3)
-
-Every Secondary response contains `last_sequence` - the last sequence number up to which the Secondary has all messages without gaps.
-
-After an ACK, the Master compares it with the sequence number of the delivered message.
-If `last_sequence` is lower, the Secondary has a gap, and the Master sends the missing messages in one batch via `POST /replicate_batch`.
-
-The Master also tracks the messages that are currently being delivered (`in_flight`) for every Secondary.
-Such messages are skipped during catch-up, because their own retry loop will deliver them.
-Only messages that were already acknowledged, but are missing on the Secondary, are sent in the batch.
-
-The ACK for a message is counted only after the catch-up is finished, so a client with `w=3` gets a response
-when the Secondary is able to show the message.
+If a Secondary was restarted and lost its log, it answers with a `last_sequence` lower than the cursor
+(in the answer to a batch or to a heartbeat). The cursor moves back, and the worker resends everything that is missing.
 
 ### Heartbeats (additional feature)
 
@@ -265,16 +270,15 @@ The status is calculated with a **phi accrual failure detector**:
 φ Status: 
 -  φ < 1 - Healthy
 - 1 ≤ φ < 8 - Suspected 
-- φ ≥ 8 (or no heartbeats at all) - Unhealthy
+- φ >= 8 (or no heartbeats at all) - Unhealthy
 
 8 is the default conviction threshold in Cassandra and Akka. With a 1s interval a Secondary becomes Suspected after 2s of silence and Unhealthy after 4s.
 
 Heartbeats are also used to:
 
-- wake up retries when a Secondary becomes Healthy again
-- catch up a Secondary without new messages: the `/health` answer contains `last_sequence`;
-  if it is lower than the Master's last sequence number, missing messages are sent in a batch
-  (in the Secondary's thread pool, so the heartbeat thread is not blocked; one catch-up at a time)
+- wake up the replication worker when a Secondary becomes Healthy again
+- detect a restarted Secondary without new messages: if `last_sequence` from `/health` is lower than the cursor,
+  the cursor moves back and the worker resends the missing messages (heartbeat itself does not send messages)
 
 `GET /health` on the Master returns the status of every Secondary:
 
@@ -331,12 +335,11 @@ Messages are stored by their sequence number.
 If a message with an already known sequence number arrives, it is ignored and logged as a duplicate.
 The check and the write are done under one lock, so two copies arriving at the same time cannot both be stored.
 
-Every response (`/replicate` and `/replicate_batch`) returns the current `last_sequence`, including responses to duplicates.
+Every response returns the current `last_sequence`, including responses to duplicates.
 
 ### API
 
-- `POST /replicate` - one message: `{"message": "m1", "sequence": 1}`
-- `POST /replicate_batch` - several messages: `{"messages": [{"message": "m1", "sequence": 1}, ...]}`
+- `POST /replicate_batch` - messages: `{"messages": [{"message": "m1", "sequence": 1}, ...]}`
 - `GET /messages` - visible messages
 - `GET /health` - `{"status": "ok", "last_sequence": N}`, used by heartbeats
 
@@ -403,7 +406,7 @@ docker compose down
 S1_DELAY=0 S2_DELAY=5 docker compose up --build -d
 ```
 
-With this configuration, Secondary 2 waits 5 seconds before processing every replicated message.
+With this configuration, Secondary 2 waits 5 seconds before processing every replicated batch.
 
 This can be used to observe temporary inconsistency between the Master and Secondary 2 and to verify different write concern levels.
 
@@ -453,7 +456,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"i3-m1","write_concern":1}'
 ```
-`{"status":"ok","time to response (s)":0.001}%`
+`{"status":"ok","time to response (s)":0.001}`
 
 
 Example with `write_concern=2`:
@@ -464,7 +467,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
   -d '{"message":"i3-m2","write_concern":2}'
 ```
 
-`{"status":"ok","time to response (s)":0.015}% `
+`{"status":"ok","time to response (s)":0.015}`
 
 Example with `write_concern=3`:
 
@@ -489,12 +492,12 @@ curl "http://127.0.0.1:8002/messages"
  ✔ Container replicated_log-secondary2-1  Started    
 ```
 
-Result of i3-m3 message
+Result of i3-m3 message (the time depends on how long Secondary 2 was down)
 ```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
   -d '{"message":"i3-m3","write_concern":3}'
-{"status":"ok","time to response (s)":38.181}%  
+{"status":"ok","time to response (s)":38.181}
 ```
 
 Read messages
@@ -509,29 +512,30 @@ Result
 ["i3-m1","i3-m2","i3-m3"]["i3-m1","i3-m2","i3-m3"]["i3-m1","i3-m2","i3-m3"]
 ```
 
-To check catch-up after a restart:
+## Catch-up after restart (manual check)
 
 ```
+docker compose down
+docker compose up --build -d
+
+curl -X POST "http://127.0.0.1:8000/messages" -H "Content-Type: application/json" -d '{"message":"m1","write_concern":3}'
+curl -X POST "http://127.0.0.1:8000/messages" -H "Content-Type: application/json" -d '{"message":"m2","write_concern":3}'
+curl -X POST "http://127.0.0.1:8000/messages" -H "Content-Type: application/json" -d '{"message":"m3","write_concern":3}'
+
 docker compose restart secondary2
-```
-
-```
+sleep 2
 curl "http://127.0.0.1:8002/messages"
-[]
+docker compose logs master | grep -E "resetting cursor|Batch ACK from http://secondary2"
 ```
 
-The next message sent to the Master triggers a catch-up batch, and Secondary 2 again returns the full log
+Secondary 2 lost its in-memory log, but gets all messages back without any new message:
 
 ```
-curl -X POST "http://127.0.0.1:8000/messages" \
-  -H "Content-Type: application/json" \
-  -d '{"message":"i3-restart","write_concern":2}'
+["m1","m2","m3"]
 
-curl "http://127.0.0.1:8002/messages"
-["i3-m1","i3-m2","i3-m3","i3-restart"]
+master INFO app.master_node: Heartbeat: http://secondary2:8000 has up to seq_N=0, master expected 3, resetting cursor
+master INFO app.transport: Batch ACK from http://secondary2:8000 for seq_N=1..3
 ```
-
-
 
 ## Heartbeats and quorum (manual check)
 
@@ -565,7 +569,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 Result
 `{"detail":"No quorum: master is in read-only mode, system cannot guarantee replication"}`
 
-After `docker compose start secondary1 secondary2` writes are accepted again, and the restarted Secondaries catch up via heartbeats.
+After `docker compose start secondary1 secondary2` writes are accepted again, and the restarted Secondaries catch up.
 ```
 curl -X POST "http://127.0.0.1:8000/messages" \
   -H "Content-Type: application/json" \
@@ -573,7 +577,7 @@ curl -X POST "http://127.0.0.1:8000/messages" \
 ```
 Result
 ```
-{"status":"ok","time to response (s)":0.001}% 
+{"status":"ok","time to response (s)":0.001}
 ```
 
 ## Testing
@@ -582,14 +586,13 @@ Result
 
 All harness tests (Iterations 1-3) are in `tests/mocked_test.py`.
 
-The mocked transport supports:
+All deliveries go through `send_batch`. The mocked transport supports:
 
 - artificial replication delays
 - a response timeout: if the delay is longer than the timeout, the Master gets a `TimeoutError`,
-  but the message is still delivered to the Secondary later (as with a slow network) - this produces duplicates
-- reordered message delivery
-- dropped messages (`set_drop` / `remove_drop`) - the message does not reach the Secondary and the Master gets a `ConnectionError`
-- batch delivery used by catch-up
+  but the batch is still delivered to the Secondary later (as with a slow network) - this produces duplicates
+- reordered delivery: the batch is delivered in reverse order
+- dropped messages (`set_drop` / `remove_drop`) - the batch does not reach the Secondary and the Master gets a `ConnectionError`
 
 Run the mocked test harness in Docker:
 
@@ -611,6 +614,7 @@ The mocked tests verify:
 - `w=1` returning without waiting for Secondaries
 - temporary inconsistency and eventual consistency
 - correct visible order when messages are physically delivered out of order
+  (Secondary 1 is dropped first, so that m1 and m2 are sent in one batch, which is then delivered as m2, m1)
 - retry of a dropped message (Iteration 3)
 - retry with delayed delivery - several copies of a message arrive, only one is stored (Iteration 3)
 - total order: a message after a gap is hidden until the missing message is retried (Iteration 3)
@@ -637,6 +641,7 @@ Msg3, W=3 -> waits for delayed Secondary 2
 Msg4, W=1 -> OK, does not wait for Msg3
 ```
 
+Msg3 waits ~10 s: Secondary 2 first processes `[Msg1]` (5 s), then `[Msg2, Msg3, Msg4]` in one batch (5 s).
 After replication completes, all nodes eventually contain `[Msg1, Msg2, Msg3, Msg4]`.
 
 **Iteration 3** - Secondary 2 is not started at the beginning:
@@ -668,13 +673,13 @@ The logs include information about:
 - received messages
 - assigned sequence numbers
 - write concern
-- received ACKs
+- batch ACKs
 - artificial replication delays
 - messages waiting because of sequence gaps
 - reordered delivery in the mocked transport
-- failed delivery attempts and the pause before the next retry
+- failed batches and the pause before the next retry
 - ignored duplicates
-- catch-up batches sent to a Secondary
+- cursor reset after a Secondary restart
 - Secondary status changes (Healthy / Suspected / Unhealthy)
 
 ## Stop the System
