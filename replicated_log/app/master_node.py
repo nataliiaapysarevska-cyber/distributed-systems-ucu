@@ -6,6 +6,7 @@ import logging
 import random
 import time
 import threading
+import asyncio
 from app.phi_failure_detector import PhiAccrualDetector, HEALTHY, UNHEALTHY
 
 logger = logging.getLogger(__name__)
@@ -29,41 +30,68 @@ class MasterNode:
 
         self.secondary_last_sequence = {s: 0 for s in secondaries}
         self.replication_progress = threading.Condition(self.lock)
+        self.async_waiters = []
         if heartbeat_interval is not None:
             for s in secondaries:
                 threading.Thread(target=self.heartbeat_loop, args=(s,), daemon=True).start()
         for s in secondaries:
             threading.Thread(target=self.replication_worker, args=(s,), daemon=True).start()
 
-    def append_message(self, message: str, w: int):
+    def _append(self, message, w):
         if not self.quorum():
             raise NoQuorumError("No quorum: master is in read-only mode, system cannot guarantee replication")
-
         if w <= 0 or w > len(self.secondaries) + 1:
             raise ValueError(f"Write concern must be between 1 and {len(self.secondaries) + 1}")
-        required_secondary_acks = w - 1
 
         with self.replication_progress:
             self.sequence += 1
             sequence = self.sequence
             self.messages.append({"sequence": sequence, "message": message})
             logger.info("Received message: %s, seq_N=%s, write_concern=%s", message, sequence, w)
-
-            # new message: wake up the couriers
             self.replication_progress.notify_all()
+        return sequence, w - 1
 
-            if required_secondary_acks == 0:
-                logger.info(
-                    "Write concern satisfied for seq_N=%s: no Secondary ACK required, return response to Client",
-                    sequence)
-                return
+    def _acked_count(self, sequence):
+        return sum(1 for s in self.secondaries if self.secondary_last_sequence[s] >= sequence)
 
+    def append_message(self, message: str, w: int):
+        sequence, required_secondary_acks = self._append(message, w)
+        if required_secondary_acks == 0:
+            return
+        with self.replication_progress:
             self.replication_progress.wait_for(
-                lambda: sum(1 for s in self.secondaries
-                            if self.secondary_last_sequence[s] >= sequence) >= required_secondary_acks)
-
+                lambda: self._acked_count(sequence) >= required_secondary_acks)
         logger.info("Write concern satisfied for seq_N=%s, message=%s", sequence, message)
 
+    async def append_message_async(self, message: str, w: int):
+        sequence, required_secondary_acks = self._append(message, w)
+        if required_secondary_acks == 0:
+            return
+
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+
+        with self.lock:
+            if self._acked_count(sequence) >= required_secondary_acks:
+                return
+            self.async_waiters.append((sequence, required_secondary_acks, loop, future))
+
+        await future
+        logger.info("Write concern satisfied for seq_N=%s, message=%s", sequence, message)
+
+    def _wake_async_waiters(self):
+        still_waiting = []
+        for sequence, required, loop, future in self.async_waiters:
+            if self._acked_count(sequence) >= required:
+                loop.call_soon_threadsafe(self._set_done, future)
+            else:
+                still_waiting.append((sequence, required, loop, future))
+        self.async_waiters = still_waiting
+
+    @staticmethod
+    def _set_done(future):
+        if not future.done():
+            future.set_result(True)
 
     def replication_worker(self, secondary):
         attempt = 0
@@ -74,6 +102,14 @@ class MasterNode:
                 start = self.secondary_last_sequence[secondary]
                 batch = [(item["sequence"], item["message"])
                          for item in self.messages[start:start + BATCH_SIZE]]
+
+            with self.lock:
+                status = self.secondary_statuses[secondary]
+                recovered = self.recovered_nodes[secondary]
+            if status == UNHEALTHY:
+                logger.info("%s is Unhealthy, replication paused until it recovers", secondary)
+                recovered.wait(timeout=self.max_delay)
+                continue
 
             try:
                 last_sequence = self.transport.send_batch(self, secondary, batch)
@@ -89,6 +125,7 @@ class MasterNode:
             with self.replication_progress:
                 self.secondary_last_sequence[secondary] = last_sequence
                 self.replication_progress.notify_all()
+                self._wake_async_waiters()
 
     def heartbeat_loop(self, secondary):
         while True:

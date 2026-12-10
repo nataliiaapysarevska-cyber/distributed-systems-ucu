@@ -30,10 +30,10 @@ master = MasterNode(
 
 
 @app.post("/messages")
-def add_message(data: Message):
+async def add_message(data: Message):
     t_start = time.perf_counter()
     try:
-        master.append_message(data.message, data.write_concern)
+        await master.append_message_async(data.message, data.write_concern)
     except ValueError as e:
         raise HTTPException(
             status_code=400,

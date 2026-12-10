@@ -223,13 +223,37 @@ The worker loop:
 3. success - the cursor becomes `last_sequence` from the answer, waiting clients are notified
 4. failure - waits and tries again
 
-A client waits (on a `threading.Condition`) until `w - 1` Secondaries have a cursor >= its sequence number.
+The worker also checks the Secondary status (heartbeats):
+
+- `Unhealthy` - the worker does not send anything and sleeps until the Secondary becomes Healthy again
+  (or `max_delay` passes); log: `http://secondary2:8000 is Unhealthy, replication paused until it recovers`
+- `Healthy` / `Suspected` / no status yet - the worker sends as usual
+
+So the Master does not waste requests on a node that is known to be down.
 
 Result:
 
 - one thread per Secondary, regardless of how many messages are pending
 - a client with `w=3` waits until the unavailable Secondary comes back; clients with `w=1` / `w=2` are not blocked
 - when the Secondary is healthy, a batch usually contains one message; after downtime it contains everything that was missed
+
+### Waiting clients (async, reworked after the review)
+
+Before, `POST /messages` was a normal `def` endpoint: FastAPI ran it in a thread pool,
+and every client with `w=3` held one thread while it was waiting for ACKs.
+Many waiting clients could take all threads, and the web server stopped answering other requests.
+
+Now `POST /messages` is `async def` and does not hold a thread while it waits:
+
+1. the message gets a sequence number (as before)
+2. the client creates an `asyncio.Future` and is added to the list of waiting clients
+3. `await future` - the event loop is free to serve other requests
+4. after every ACK the replication worker checks the waiting clients; when one has enough ACKs,
+   the worker wakes it with `loop.call_soon_threadsafe(...)` (the worker is a normal thread, not part of the event loop)
+
+Before a client is added to the list, the ACK count is checked under the lock, so an ACK that came in between is not lost.
+
+The sync `append_message` (waiting on a `threading.Condition`) is kept for the harness tests.
 
 ### Retry
 
@@ -270,7 +294,7 @@ The status is calculated with a **phi accrual failure detector**:
 φ Status: 
 -  φ < 1 - Healthy
 - 1 ≤ φ < 8 - Suspected 
-- φ >= 8 (or no heartbeats at all) - Unhealthy
+- φ ≥ 8 (or no heartbeats at all) - Unhealthy
 
 8 is the default conviction threshold in Cassandra and Akka. With a 1s interval a Secondary becomes Suspected after 2s of silence and Unhealthy after 4s.
 
@@ -630,7 +654,7 @@ The acceptance test starts and stops the containers itself (via `docker compose`
 python -m tests.acceptance_test
 ```
 
-Docker must be running. The test runs two scenarios one after another, each on a clean set of containers.
+Docker must be running. The test runs three scenarios one after another, each on a clean set of containers.
 
 **Iteration 2** - all nodes are running, Secondary 2 is delayed by 5 seconds:
 
@@ -656,6 +680,28 @@ After replication completes, all nodes eventually contain `[Msg1, Msg2, Msg3, Ms
 7. S2 -> [Msg1, Msg2, Msg3, Msg4]
 ```
 
+**Iteration 3 fix** - the web server is not blocked by waiting clients:
+
+```text
+1. Start M + S1 + S2, stop S2, wait until S2 is Unhealthy
+2. 80 clients with W=3 -> all of them wait
+3. W=2 message and GET /health -> answered immediately
+4. Start S2 -> all 80 clients get an answer, S2 has all messages in the same order as the Master
+```
+
+Result:
+
+```text
+80 clients are waiting
+W=2 message took 0.021 seconds, server says: {'status': 'ok', 'time to response (s)': 0.006}
+GET /health took 0.012 seconds: {'http://secondary1:8000': 'Healthy', 'http://secondary2:8000': 'Unhealthy'}
+All 80 W=3 clients answered 1.16s after S2 started
+S2 has all 81 messages in the same order as the Master
+```
+
+All 80 clients share one `httpx.Client`: with a separate client per request the test itself was slow
+(4 s on the client side, while the server answered in 0.01 s).
+
 ## Logging
 
 View Docker logs:
@@ -678,6 +724,7 @@ The logs include information about:
 - messages waiting because of sequence gaps
 - reordered delivery in the mocked transport
 - failed batches and the pause before the next retry
+- replication paused for an Unhealthy Secondary
 - ignored duplicates
 - cursor reset after a Secondary restart
 - Secondary status changes (Healthy / Suspected / Unhealthy)
